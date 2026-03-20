@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>2D动作博弈：75%黄金视口与防污染装甲</title>
+    <style>
+        /* 废除 flexbox，彻底阻断第三方广告 div 的挤压污染 */
+        body { 
+            margin: 0; padding: 0; background-color: #000; color: #fff; 
+            width: 100vw; height: 100vh; overflow: hidden; 
+            font-family: monospace; 
+        }
+        
+        /* 绝对居中 + 75% 视口双重压制 + 16:9 刚性锁定 */
+        canvas { 
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            
+            /* 尝试铺满，但受限于 75vw 和 75vh 的双重边界，并强制等比缩放 */
+            width: 100%; 
+            max-width: 75vw; 
+            max-height: 75vh; 
+            aspect-ratio: 16 / 9;
+            
+            background-color: #111; 
+            border: 2px solid #444; 
+            box-shadow: 0 0 30px rgba(255, 255, 255, 0.15); 
+            z-index: 1; 
+        }
+
+        #ui { 
+            position: absolute; top: 15px; left: 20px; pointer-events: none; 
+            background: rgba(0, 0, 0, 0.75); padding: 15px 20px; border-radius: 8px; 
+            border: 1px solid #333; max-width: 380px; line-height: 1.5; 
+            z-index: 10; 
+        }
+        #ui h2 { margin-top: 0; color: #fff; font-size: 18px; }
+        .key { background: #333; padding: 2px 6px; border-radius: 3px; color: #0f0; font-weight: bold;}
+        #winMsg { color: #0ff; display: none; margin-top: 15px; font-size: 1.1em; font-weight: bold; }
+        #controlsList { color: #aaa; margin-top: 10px; font-size: 0.9em; line-height: 1.6; border-top: 1px solid #444; padding-top: 10px; }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <h2>协作解谜：0.4x 史莱姆连环献祭</h2>
+    <div id="controlsList">
+        <p>探索世界以解锁操作法则...</p>
+    </div>
+    <div id="winMsg"></div>
+</div>
+
+<canvas id="gameCanvas" width="1280" height="720"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const winMsg = document.getElementById('winMsg');
+    const controlsList = document.getElementById('controlsList');
+
+    const TIME_SCALE = 0.4; 
+    const OFFSET = 3000; 
+    const WORLD_WIDTH = 3850 + OFFSET; 
+    const ZOOM_FACTOR = 1.2 / 1.4; 
+
+    let keys = {}; let activePlayerIndex = 0; let gameState = 'playing';
+    let camera = { x: 0, y: 0, smoothing: 0.08 };
+    let mousePos = { x: 0, y: 0 }; 
+
+    const GRAVITY = 0.35 * TIME_SCALE; 
+    const FRICTION_GROUND = Math.pow(0.8, TIME_SCALE); 
+    const FRICTION_AIR = Math.pow(0.98, TIME_SCALE);   
+    const MOVE_ACCEL = 1.5 * TIME_SCALE;              
+    const AIR_ACCEL = 0.3 * TIME_SCALE;                
+    const JUMP_FORCE = -8;                            
+    const MAX_SPEED = 50;                             
+    
+    const BASE_EXPLOSION_POWER = 5.3;                  
+    const MASS_EXPLOSION_BOOST = 1.3;                  
+
+    let players = []; let platforms = []; let foods = []; let particles = [];
+    let checkpointGroups = []; 
+    
+    let unlockedCheckpoints = [null, null, null];
+    let latestCheckpointIndex = -1;
+    const cpNames = ['悬崖', '孤岛', '高塔'];
+    let vPressStartTime = 0;
+    let vLongPressed = false;
+
+    let tut = { phase: 0, a: false, d: false, space: false, fCount: 0, one: false, two: false, three: false, abyssTriggered: false };
+
+    function getCenterDistance(p1, p2) {
+        let cx1 = p1.x + p1.size/2; let cy1 = p1.y + p1.size/2;
+        let cx2 = p2.x + p2.size/2; let cy2 = p2.y + p2.size/2;
+        return Math.sqrt(Math.pow(cx1-cx2, 2) + Math.pow(cy1-cy2, 2));
+    }
+    function getDistanceToPoint(cx1, cy1, p2) {
+        let cx2 = p2.x + p2.size/2; let cy2 = p2.y + p2.size/2;
+        return Math.sqrt(Math.pow(cx1-cx2, 2) + Math.pow(cy1-cy2, 2));
+    }
+
+    function fullReset() {
+        gameState = 'playing'; activePlayerIndex = 0; keys = {}; winMsg.style.display = 'none';
+        camera.x = 0; camera.y = 0; canvas.style.cursor = 'default';
+        unlockedCheckpoints = [null, null, null]; latestCheckpointIndex = -1;
+        vLongPressed = false;
+        
+        tut = { phase: 0, a: false, d: false, space: false, fCount: 0, one: false, two: false, three: false, abyssTriggered: false };
+
+        players = [
+            { id: 1, color: '#A65353', x: 100, y: 500, vx: 0, vy: 0, size: 40, mass: 6, alive: true, onGround: false, standingOn: null, oldX: 100, oldY: 500, facingRight: true },
+            { id: 2, color: '#53A653', x: 100, y: 500, vx: 0, vy: 0, size: 40, mass: 6, alive: false, onGround: false, standingOn: null, oldX: 100, oldY: 500, facingRight: true },
+            { id: 3, color: '#5353A6', x: 100, y: 500, vx: 0, vy: 0, size: 40, mass: 6, alive: false, onGround: false, standingOn: null, oldX: 100, oldY: 500, facingRight: true }
+        ];
+
+        platforms = [
+            { x: 0, y: 600, w: 400, h: 1500 }, 
+            { x: 400, y: 530, w: OFFSET - 400, h: 1500 }, 
+            
+            { x: 0 + OFFSET, y: 530, w: 250, h: 1500 },     
+            { x: 850 + OFFSET, y: 500, w: 1000, h: 1500 }, 
+            { x: 1183 + OFFSET, y: 385, w: 334, h: 20 }, 
+            { x: 2250 + OFFSET, y: 200, w: 1000, h: 1800 }, 
+            
+            { x: -2000, y: -1500, w: 2000, h: 4000 },      
+            { x: WORLD_WIDTH, y: -1500, w: 50, h: 4000 }, 
+            { x: 0, y: -1500, w: WORLD_WIDTH, h: 50 } 
+        ];
+
+        checkpointGroups = [
+            { active: true, buttons: [{x: OFFSET - 265, y: 520, w: 20, h: 10, pressed: false}, {x: OFFSET - 175, y: 520, w: 20, h: 10, pressed: false}, {x: OFFSET - 85, y: 520, w: 20, h: 10, pressed: false}] },
+            { active: true, buttons: [{x: 1250 + OFFSET, y: 490, w: 20, h: 10, pressed: false}, {x: 1340 + OFFSET, y: 490, w: 20, h: 10, pressed: false}, {x: 1430 + OFFSET, y: 490, w: 20, h: 10, pressed: false}] },
+            { active: true, buttons: [{x: 2650 + OFFSET, y: 190, w: 20, h: 10, pressed: false}, {x: 2740 + OFFSET, y: 190, w: 20, h: 10, pressed: false}, {x: 2830 + OFFSET, y: 190, w: 20, h: 10, pressed: false}] }
+        ];
+
+        foods = [];
+        for(let i=0; i<9; i++) foods.push({ x: 700 + i * 40, y: 480, size: 8, active: true });
+        let islandFoodStartX = 1190 + OFFSET;
+        for(let i=0; i<10; i++) foods.push({ x: islandFoodStartX + i * 35, y: 375, size: 8, active: true });
+        particles = [];
+    }
+
+    function loadCheckpoint(index) {
+        let loadIdx = index !== undefined ? index : latestCheckpointIndex;
+        if (loadIdx === -1 || !unlockedCheckpoints[loadIdx]) { fullReset(); return; }
+        
+        let targetState = unlockedCheckpoints[loadIdx];
+        gameState = 'playing'; winMsg.style.display = 'none'; keys = {};
+        canvas.style.cursor = 'default';
+        foods = targetState.foods.map(f => ({...f}));
+
+        players.forEach((p, idx) => {
+            let sp = targetState.players[idx];
+            p.alive = sp.alive; p.mass = sp.mass; p.size = sp.size; p.x = sp.x; p.y = sp.y;
+            p.vx = 0; p.vy = 0; p.onGround = false; p.standingOn = null; p.oldX = p.x; p.oldY = p.y;
+            p.facingRight = sp.facingRight !== undefined ? sp.facingRight : true;
+        });
+
+        activePlayerIndex = 0;
+        while(activePlayerIndex < players.length && !players[activePlayerIndex].alive) activePlayerIndex++;
+        if (activePlayerIndex >= players.length) activePlayerIndex = 0;
+        
+        particles = [];
+        if(targetState && !checkpointGroups[0].active) tut.phase = 6; 
+        players.forEach(p => { if(p.alive) createParticles(p.x + p.size/2, p.y + p.size/2, 30, '#0ff'); });
+    }
+
+    function updatePersistentUI() {
+        let html = "";
+        if (tut.phase >= 1) html += '基础: <span class="key">A</span> / <span class="key">D</span> 移动 | <span class="key">空格</span> 跳跃<br>';
+        if (tut.phase >= 3) html += '复活: <span class="key">F</span> (消耗质量在身前唤醒队友)<br>';
+        if (tut.phase >= 4) html += '切换: <span class="key">1</span><span class="key">2</span><span class="key">3</span> 控制 红/绿/蓝 史莱姆<br>';
+        if (tut.phase >= 5) html += '协作: <span class="key">E</span> (将质量传给最近队友)<br>';
+        if (tut.phase >= 6) {
+            html += '献祭: <span class="key">R</span> (自爆产生推力并自动接管)<br>';
+            html += '时空: <span class="key">V</span> 短按快读 / <strong style="color:#0f0;">长按打开菜单</strong><br>';
+        }
+        if (html === "") html = "<p>探索世界以解锁操作法则...</p>";
+        controlsList.innerHTML = html;
+    }
+
+    canvas.addEventListener('mousemove', e => {
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+        mousePos.x = (e.clientX - rect.left) * scaleX;
+        mousePos.y = (e.clientY - rect.top) * scaleY;
+    });
+
+    canvas.addEventListener('mousedown', e => {
+        if (gameState === 'saveMenu') {
+            for(let i=0; i<3; i++) {
+                if (unlockedCheckpoints[i]) {
+                    let y = 310 + i * 85; 
+                    if (mousePos.x > canvas.width/2 - 200 && mousePos.x < canvas.width/2 + 200 &&
+                        mousePos.y > y - 35 && mousePos.y < y + 20) {
+                        loadCheckpoint(i);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    window.addEventListener('keydown', e => {
+        let k = e.key.toLowerCase(); 
+        
+        if (gameState === 'saveMenu') {
+            if (!keys[k]) {
+                if (k === '1' && unlockedCheckpoints[0]) loadCheckpoint(0);
+                if (k === '2' && unlockedCheckpoints[1]) loadCheckpoint(1);
+                if (k === '3' && unlockedCheckpoints[2]) loadCheckpoint(2);
+                if (k === 'escape' || k === 'v') { gameState = 'playing'; canvas.style.cursor = 'default'; }
+            }
+            keys[k] = true;
+            return;
+        }
+
+        if (k === 'v' && !keys['v']) {
+            vPressStartTime = Date.now();
+            vLongPressed = false;
+        }
+        keys[k] = true;
+        
+        if (gameState !== 'playing') return;
+
+        if (tut.phase === 0) {
+            if (k === 'a' || k === 'd') { tut.a = true; tut.d = true; }
+            if (k === ' ' || k === 'w') tut.space = true;
+        }
+        if (tut.phase === 3) {
+            if (k === '1') tut.one = true; if (k === '2') tut.two = true; if (k === '3') tut.three = true;
+        }
+
+        if (k === '1' && players[0].alive) activePlayerIndex = 0;
+        if (k === '2' && players[1].alive) activePlayerIndex = 1;
+        if (k === '3' && players[2].alive) activePlayerIndex = 2;
+        if (k === 'r') explode();
+        if (k === 'e') transferMass();
+        if (k === 'f') revive();
+        
+        if (k === ' ' || k === 'w') {
+            let p = players[activePlayerIndex];
+            if (p.alive && p.onGround) { p.vy = JUMP_FORCE; p.onGround = false; p.standingOn = null; }
+        }
+    });
+
+    window.addEventListener('keyup', e => {
+        let k = e.key.toLowerCase(); 
+        keys[k] = false;
+        
+        if (k === 'v') {
+            if (gameState === 'playing' && !vLongPressed && Date.now() - vPressStartTime <= 400 && vPressStartTime !== 0) {
+                loadCheckpoint(); 
+            }
+            vPressStartTime = 0;
+        }
+    });
+
+    function switchPlayerFallback() {
+        for(let i=1; i<=players.length; i++) {
+            let next = (activePlayerIndex + i) % players.length;
+            if (players[next].alive) { activePlayerIndex = next; break; }
+        }
+    }
+
+    function transferMass() {
+        let p = players[activePlayerIndex];
+        if (!p.alive || p.mass <= 1) return;
+        let target = null; let minDist = Infinity;
+        players.forEach((other, idx) => {
+            if (idx !== activePlayerIndex && other.alive) {
+                let dist = getCenterDistance(p, other);
+                if (dist < 120 && dist < minDist) { minDist = dist; target = other; }
+            }
+        });
+        if (target) {
+            p.mass -= 1; p.size -= 4; p.y += 4; 
+            target.mass += 1; target.size += 4; target.y -= 4;
+            
+            players.forEach(other => {
+                if (other.alive && other.id !== target.id) {
+                    if (checkAABB(other, target)) {
+                        if (other.y + other.size <= target.y + target.size * 0.8) other.y = target.y - other.size;
+                    }
+                }
+            });
+            createParticles(p.x + p.size/2, p.y + p.size/2, 10, p.color);
+        }
+    }
+
+    function explode() {
+        if (tut.phase < 6) return;
+        
+        let p = players[activePlayerIndex];
+        if (!p.alive) return;
+        p.alive = false; createParticles(p.x + p.size/2, p.y + p.size/2, 50, p.color); 
+
+        let explosionPower = BASE_EXPLOSION_POWER + (p.mass * MASS_EXPLOSION_BOOST); 
+        let explodeCenterX = p.x + p.size/2; let explodeCenterY = p.y + p.size/2;
+
+        players.forEach((other, idx) => {
+            if (idx !== activePlayerIndex && other.alive) {
+                let dx = (other.x + other.size/2) - explodeCenterX; let dy = (other.y + other.size/2) - explodeCenterY;
+                if (Math.abs(dx) < 0.1 && Math.abs(dy) < 0.1) { dx = (Math.random() - 0.5) * 2; dy = -1; }
+                let dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < 150 + p.size * 2) {
+                    let nx = dx / dist; let ny = dy / dist;
+                    if (ny > -0.2) ny = -0.5; if (Math.abs(nx) < 0.2) nx = (nx < 0 ? -0.5 : 0.5);
+                    other.vx += nx * explosionPower; other.vy += ny * explosionPower - 2; 
+                    other.onGround = false; other.standingOn = null; 
+                }
+            }
+        });
+        
+        let closestIdx = -1; let minSurvivingDist = Infinity;
+        players.forEach((other, idx) => {
+            if (other.alive) {
+                let dist = getDistanceToPoint(explodeCenterX, explodeCenterY, other);
+                if (dist < minSurvivingDist) { minSurvivingDist = dist; closestIdx = idx; }
+            }
+        });
+        if (closestIdx !== -1) activePlayerIndex = closestIdx; else switchPlayerFallback(); 
+    }
+
+    function revive() {
+        if (tut.phase < 2) return;
+        let p = players[activePlayerIndex];
+        if (!p.alive || !p.onGround || p.mass <= 1) return;
+        let deadTeammate = players.find(other => !other.alive);
+        
+        if (deadTeammate) {
+            p.mass -= 1; p.size -= 4; p.y += 4;
+            deadTeammate.alive = true; deadTeammate.mass = 1; deadTeammate.size = 20;
+            
+            let dir = (p.facingRight !== false) ? 1 : -1; 
+            let spawnX = (dir === 1) ? p.x + p.size : p.x - deadTeammate.size;
+            let spawnY = (p.y + p.size) - deadTeammate.size; 
+            
+            let collision = true;
+            let safety = 0;
+            while (collision && safety < 10) {
+                collision = false;
+                for (let other of players) {
+                    if (other.alive && other.id !== deadTeammate.id) {
+                        if (spawnX < other.x + other.size && spawnX + deadTeammate.size > other.x &&
+                            spawnY < other.y + other.size && spawnY + deadTeammate.size > other.y) {
+                            collision = true;
+                            spawnX = (dir === 1) ? other.x + other.size : other.x - deadTeammate.size;
+                            break;
+                        }
+                    }
+                }
+                safety++; 
+            }
+
+            deadTeammate.x = spawnX; 
+            deadTeammate.y = spawnY; 
+            deadTeammate.vx = 0; 
+            deadTeammate.vy = 0; 
+            deadTeammate.standingOn = null;
+            deadTeammate.facingRight = p.facingRight;
+            
+            createParticles(deadTeammate.x + 10, deadTeammate.y + 10, 30, deadTeammate.color);
+            if(tut.phase === 2) tut.fCount++;
+        }
+    }
+
+    function update() {
+        if (gameState === 'playing' && keys['v'] && vPressStartTime > 0 && Date.now() - vPressStartTime > 400 && !vLongPressed) {
+            gameState = 'saveMenu';
+            vLongPressed = true;
+            return; 
+        }
+
+        let airwallX = Infinity;
+        if (tut.phase === 0) airwallX = 600; 
+        else if (tut.phase === 1) airwallX = 1400; 
+        else if (tut.phase === 2 || tut.phase === 3 || tut.phase === 4) airwallX = 2600; 
+        else if (tut.phase === 5) airwallX = OFFSET; 
+
+        let oldPhase = tut.phase;
+        if (tut.phase === 0 && tut.a && tut.d && tut.space) tut.phase = 1;
+        if (tut.phase === 1 && players[0].mass >= 15) tut.phase = 2;
+        if (tut.phase === 2 && tut.fCount >= 2) tut.phase = 3;
+        if (tut.phase === 3 && tut.one && tut.two && tut.three) tut.phase = 4;
+        if (tut.phase === 4 && players[0].mass >= 5 && players[1].mass >= 5 && players[2].mass >= 5) tut.phase = 5;
+        if (tut.phase === 5 && !checkpointGroups[0].active) tut.phase = 6;
+        if (oldPhase !== tut.phase) updatePersistentUI();
+
+        updateCamera(airwallX);
+
+        checkpointGroups.forEach(group => { if (group.active) group.buttons.forEach(b => b.pressed = false); });
+
+        let activePlayer = players[activePlayerIndex];
+        if (activePlayer && activePlayer.alive) {
+            let accel = activePlayer.onGround ? MOVE_ACCEL : AIR_ACCEL;
+            if (keys['a']) { activePlayer.vx -= accel; activePlayer.facingRight = false; }
+            if (keys['d']) { activePlayer.vx += accel; activePlayer.facingRight = true; }
+        }
+
+        players.forEach(p => { p.oldX = p.x; p.oldY = p.y; });
+
+        players.forEach(p => {
+            if (!p.alive) return;
+            
+            let currentFriction = p.onGround ? FRICTION_GROUND : FRICTION_AIR;
+            if (p.id === players[activePlayerIndex].id && p.onGround && !keys['a'] && !keys['d']) {
+                currentFriction = Math.pow(0.4, TIME_SCALE); 
+            }
+            
+            p.vx *= currentFriction; 
+            p.vy += GRAVITY; 
+            
+            if (p.vx > MAX_SPEED) p.vx = MAX_SPEED; 
+            if (p.vx < -MAX_SPEED) p.vx = -MAX_SPEED; 
+            if (p.vy > MAX_SPEED) p.vy = MAX_SPEED;
+
+            let prevX = p.x;
+            p.x += p.vx * TIME_SCALE; 
+            if (p.x + p.size > airwallX) { p.x = airwallX - p.size; p.vx = 0; }
+
+            platforms.forEach(plat => {
+                if (checkAABB(p, plat)) {
+                    if (p.vx > 0) p.x = plat.x - p.size; else if (p.vx < 0) p.x = plat.x + plat.w;
+                    p.vx = 0;
+                }
+            });
+
+            let actualDx = p.x - prevX;
+            if (actualDx !== 0) {
+                let pushRiders = (baseP, shiftX) => {
+                    players.forEach(rider => {
+                        if (rider.alive && rider.standingOn && rider.standingOn.id === baseP.id) {
+                            let riderPrevX = rider.x;
+                            rider.x += shiftX; 
+                            
+                            if (rider.x + rider.size > airwallX) rider.x = airwallX - rider.size;
+                            
+                            platforms.forEach(plat => {
+                                if (checkAABB(rider, plat)) {
+                                    if (shiftX > 0) rider.x = plat.x - rider.size;
+                                    else if (shiftX < 0) rider.x = plat.x + plat.w;
+                                }
+                            });
+                            
+                            let riderActualDx = rider.x - riderPrevX;
+                            if (riderActualDx !== 0) pushRiders(rider, riderActualDx);
+                        }
+                    });
+                };
+                pushRiders(p, actualDx);
+            }
+        });
+
+        players.forEach(p => {
+            if (!p.alive) return;
+            p.y += p.vy * TIME_SCALE; p.onGround = false; p.standingOn = null; 
+
+            platforms.forEach(plat => {
+                if (checkAABB(p, plat)) {
+                    if (p.vy > 0) { p.y = plat.y - p.size; p.vy = 0; p.onGround = true; } 
+                    else if (p.vy < 0) { p.y = plat.y + plat.h; p.vy = 0; }
+                }
+            });
+        });
+
+        if (!keys['s']) {
+            let sortedRiders = [...players].filter(p => p.alive).sort((a, b) => b.y - a.y);
+            
+            for (let i = 0; i < sortedRiders.length; i++) {
+                let bottomP = sortedRiders[i];
+                for (let j = i + 1; j < sortedRiders.length; j++) {
+                    let topP = sortedRiders[j];
+                    
+                    if (topP.x < bottomP.x + bottomP.size && topP.x + topP.size > bottomP.x) {
+                        if (topP.oldY + topP.size <= bottomP.oldY + 1.0) {
+                            if (topP.y + topP.size > bottomP.y) {
+                                topP.y = bottomP.y - topP.size;
+                                
+                                if (bottomP.vy < topP.vy) {
+                                    topP.vy = bottomP.vy;
+                                } 
+                                
+                                topP.onGround = true;
+                                topP.standingOn = bottomP;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        players.forEach(p => {
+            if (!p.alive) return;
+            if (p.y > 800) {
+                p.alive = false; createParticles(p.x, 750, 20, '#f00');
+                if (p.x > OFFSET && p.x < OFFSET + 850) tut.abyssTriggered = true;
+                switchPlayerFallback();
+            }
+            foods.forEach(food => {
+                if (food.active && checkAABB(p, {x: food.x, y: food.y, w: food.size, h: food.size})) {
+                    food.active = false; p.mass += 1; p.size += 4; p.y -= 4; 
+                    
+                    players.forEach(other => {
+                        if (other.alive && other.id !== p.id && checkAABB(other, p)) {
+                            if (other.y + other.size <= p.y + p.size * 0.8) other.y = p.y - other.size;
+                        }
+                    });
+                    createParticles(food.x, food.y, 8, '#fff');
+                }
+            });
+            checkpointGroups.forEach((group, gIdx) => {
+                if (group.active) { group.buttons.forEach(b => { if (checkAABB(p, {x: b.x, y: b.y, w: b.w, h: b.h})) b.pressed = true; }); }
+            });
+        });
+
+        checkpointGroups.forEach((group, gIdx) => {
+            if (group.active) {
+                let allPressed = group.buttons.every(b => b.pressed);
+                if (allPressed) {
+                    group.active = false; 
+                    let snapshot = {
+                        players: players.map(pl => ({ id: pl.id, color: pl.color, x: pl.x, y: pl.y, size: pl.size, mass: pl.mass, alive: pl.alive, facingRight: pl.facingRight })),
+                        foods: foods.map(f => ({...f}))
+                    };
+                    unlockedCheckpoints[gIdx] = snapshot;
+                    latestCheckpointIndex = gIdx;
+
+                    group.buttons.forEach(b => { createParticles(b.x + b.w/2, b.y, 25, '#0ff'); });
+                }
+            }
+        });
+
+        let allSafe = players.every(p => p.alive && isInEndPlatform(p) && p.onGround);
+        let anyoneSafe = players.some(p => p.alive && isInEndPlatform(p) && p.onGround);
+        let anyoneDead = players.some(p => !p.alive);
+
+        if (allSafe) { winMsg.innerHTML = "🎉 完美通关：所有火种已抵达！"; winMsg.style.display = 'block'; } 
+        else if (anyoneSafe && anyoneDead) { winMsg.innerHTML = "✨ 火种已抵达！请按 F 消耗质量复活队友。"; winMsg.style.display = 'block'; } 
+        else { winMsg.style.display = 'none'; }
+
+        updateParticles();
+    }
+
+    function updateCamera(airwallX) {
+        let activePlayer = players[activePlayerIndex];
+        if (!activePlayer || !activePlayer.alive) {
+            let sacrifice = players.find(p => !p.alive);
+            if (sacrifice) centerCameraOn(sacrifice.x, sacrifice.y, airwallX);
+            return;
+        }
+        centerCameraOn(activePlayer.x, activePlayer.y, airwallX);
+    }
+
+    function centerCameraOn(worldX, worldY, airwallX) {
+        let viewWidth = canvas.width / ZOOM_FACTOR; let viewHeight = canvas.height / ZOOM_FACTOR;
+        let targetX = worldX - viewWidth / 2; let targetY = worldY - viewHeight + 420; 
+        
+        let maxX = Math.min(WORLD_WIDTH - viewWidth + 50, airwallX - viewWidth + 100); 
+        if (targetX < 0) targetX = 0; if (targetX > maxX) targetX = maxX;
+        let maxY = 400; let minY = -1500; 
+        if (targetY > maxY) targetY = maxY; if (targetY < minY) targetY = minY;
+
+        camera.x += (targetX - camera.x) * camera.smoothing; camera.y += (targetY - camera.y) * camera.smoothing;
+    }
+
+    function drawTutorialOverlay() {
+        ctx.save(); ctx.resetTransform(); ctx.textAlign = 'center'; ctx.font = 'bold 22px monospace';
+        let p1 = players[0]; let p2 = players[1]; let p3 = players[2]; 
+        let texts = [];
+
+        if (tut.phase === 0) {
+            let adPressed = tut.a || tut.d;
+            texts = [ { t: "【教程 1/6】 A/D/空格，可以", c: "#fff" }, { t: "左", c: adPressed ? "#ff0" : "#fff" }, { t: "/", c: "#fff" }, { t: "右", c: adPressed ? "#ff0" : "#fff" }, { t: "/", c: "#fff" }, { t: "跳跃", c: tut.space ? "#ff0" : "#fff" } ];
+        } else if (tut.phase === 1) {
+            let done = p1.mass >= 15;
+            texts = [ { t: "【教程 2/6】 吃下食物，增加", c: "#fff" }, { t: `质量至 [${p1.mass}]/15点`, c: done ? "#ff0" : "#fff" } ];
+        } else if (tut.phase === 2) {
+            let f1 = tut.fCount >= 1; let f2 = tut.fCount >= 2;
+            texts = [ { t: "【教程 3/6】 站在平地按 ", c: "#fff" }, { t: "F", c: f2 ? "#ff0" : (f1 ? "#ffaa00" : "#fff") }, { t: ` 复活队友 [已复活: ${tut.fCount}/2]`, c: f2 ? "#ff0" : "#fff" } ];
+        } else if (tut.phase === 3) {
+            texts = [ { t: "【教程 4/6】 按 ", c: "#fff" }, { t: "1", c: tut.one ? "#ff0" : "#fff" }, { t: "/", c: "#fff" }, { t: "2", c: tut.two ? "#ff0" : "#fff" }, { t: "/", c: "#fff" }, { t: "3", c: tut.three ? "#ff0" : "#fff" }, { t: " 切换 ", c: "#fff" }, { t: "红", c: tut.one ? "#A65353" : "#fff" }, { t: "/", c: "#fff" }, { t: "绿", c: tut.two ? "#53A653" : "#fff" }, { t: "/", c: "#fff" }, { t: "蓝", c: tut.three ? "#5353A6" : "#fff" } ];
+        } else if (tut.phase === 4) {
+            texts = [ 
+                { t: "【教程 5/6】 按 ", c: "#fff" }, { t: "E", c: "#0f0" }, { t: " 传质量给最近队友，达到 ", c: "#fff" },
+                { t: "[ ", c: "#fff" },
+                { t: "5", grad: { mass: p1.mass, color: '#A65353' } }, { t: " / ", c: "#fff" },
+                { t: "5", grad: { mass: p2.mass, color: '#53A653' } }, { t: " / ", c: "#fff" },
+                { t: "5", grad: { mass: p3.mass, color: '#5353A6' } }, { t: " ]", c: "#fff" }
+            ];
+        } else if (tut.phase === 5) {
+            texts = [ { t: "【教程 6/6】 必须三人 ", c: "#fff" }, { t: "同时踩下右侧机关", c: "#ff0" }, { t: "。然后长按 ", c: "#fff" }, { t: "V", c: "#ff0" }, { t: " 打开菜单", c: "#fff" } ];
+        } else if (tut.phase >= 6 && players[0].x > OFFSET - 300 && players[0].x < OFFSET + 200) {
+            texts = [{ t: "【实战开始】 按 R 自爆。质量越大推力越强，但自身越难被推飞。", c: "#ff0" }];
+        } else if (tut.phase >= 6 && players[0].x > OFFSET + 700 && players[0].x < OFFSET + 1300) {
+            texts = [{ t: "【进阶】 跳到队友头顶可叠放。按 F 可以消耗一点质量复活队友", c: "#0f0" }];
+        }
+
+        if (tut.abyssTriggered && players.some(p => p.y > 600 && p.x > OFFSET && p.x < OFFSET + 1000)) {
+            texts = [{ t: "⚠️ 坠落空中时，果断连按 R 献祭进行多级火箭连爆！", c: "#f55" }];
+        }
+
+        if (texts.length > 0) {
+            ctx.fillStyle = "rgba(0,0,0,0.6)"; ctx.fillRect(0, 60, canvas.width, 48);
+            let totalWidth = 0; texts.forEach(txt => totalWidth += ctx.measureText(txt.t).width);
+            let startX = (canvas.width - totalWidth) / 2;
+            
+            texts.forEach(txt => { 
+                if (txt.grad) {
+                    let pct = Math.max(0, Math.min(1, txt.grad.mass / 5));
+                    if (pct <= 0) ctx.fillStyle = "#fff";
+                    else if (pct >= 1) ctx.fillStyle = txt.grad.color;
+                    else {
+                        let g = ctx.createLinearGradient(0, 92 - 19, 0, 92); 
+                        g.addColorStop(0, "#fff"); g.addColorStop(1 - pct, "#fff");
+                        g.addColorStop(1 - pct + 0.001, txt.grad.color); g.addColorStop(1, txt.grad.color);
+                        ctx.fillStyle = g;
+                    }
+                } else {
+                    ctx.fillStyle = txt.c; 
+                }
+                ctx.fillText(txt.t, startX + ctx.measureText(txt.t).width / 2, 92); 
+                startX += ctx.measureText(txt.t).width; 
+            });
+        }
+        ctx.restore();
+    }
+
+    function drawSaveMenu() {
+        ctx.save(); ctx.resetTransform();
+        
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.fillStyle = '#0ff'; ctx.font = 'bold 36px monospace'; ctx.textAlign = 'center';
+        ctx.fillText('=== 时空道标网络 ===', canvas.width/2, 190);
+
+        ctx.font = 'bold 24px monospace';
+        let hoveringAny = false;
+        
+        for(let i=0; i<3; i++) {
+            let isUnlocked = !!unlockedCheckpoints[i];
+            let isCurrent = (i === latestCheckpointIndex);
+            let y = 310 + i * 85;
+            
+            let isHover = isUnlocked && 
+                          mousePos.x > canvas.width/2 - 200 && mousePos.x < canvas.width/2 + 200 &&
+                          mousePos.y > y - 35 && mousePos.y < y + 20;
+            
+            if (isHover) hoveringAny = true;
+            
+            ctx.fillStyle = isUnlocked ? (isHover ? '#fff' : (isCurrent ? '#0f0' : '#aaa')) : '#555';
+            
+            let txt = `[${i+1}] 载入 ${cpNames[i]}`;
+            if (!isUnlocked) txt += ' (未解锁)';
+            if (isCurrent) txt += ' <当前最后记录>';
+            
+            ctx.fillText(txt, canvas.width/2, y);
+        }
+
+        canvas.style.cursor = (gameState === 'saveMenu' && hoveringAny) ? 'pointer' : 'default';
+
+        ctx.fillStyle = '#aaa'; ctx.font = '18px monospace';
+        ctx.fillText('按 [V] 或 [Esc] 键关闭折跃网络，支持鼠标直接点击节点', canvas.width/2, 600);
+
+        ctx.restore();
+    }
+
+    function draw() {
+        ctx.fillStyle = '#111'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.save(); ctx.scale(ZOOM_FACTOR, ZOOM_FACTOR); ctx.translate(-camera.x, -camera.y); 
+        
+        platforms.forEach((plat, index) => { ctx.fillStyle = '#444'; ctx.fillRect(plat.x, plat.y, plat.w, plat.h); ctx.fillStyle = '#666'; ctx.fillRect(plat.x, plat.y, plat.w, 4); });
+        checkpointGroups.forEach(group => { group.buttons.forEach(b => { let isDown = b.pressed || !group.active; let drawY = isDown ? b.y + 6 : b.y; let drawH = isDown ? b.h - 6 : b.h; ctx.fillStyle = !group.active ? '#0ff' : (b.pressed ? '#0ff' : '#fff'); ctx.fillRect(b.x, drawY, b.w, drawH); }); });
+        ctx.fillStyle = '#fff'; foods.forEach(food => { if (food.active) ctx.fillRect(food.x, food.y, food.size, food.size); });
+        particles.forEach(pt => { ctx.fillStyle = pt.color; ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife); ctx.fillRect(pt.x, pt.y, pt.size, pt.size); }); ctx.globalAlpha = 1.0;
+
+        players.forEach((p, idx) => {
+            if (!p.alive) return;
+            ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); ctx.fillStyle = '#000'; let eyeSize = Math.max(2, p.size * 0.15);
+            ctx.fillRect(p.x + p.size * 0.2, p.y + p.size * 0.2, eyeSize, eyeSize); ctx.fillRect(p.x + p.size * 0.6, p.y + p.size * 0.2, eyeSize, eyeSize);
+            ctx.fillStyle = '#fff'; ctx.font = '12px monospace'; ctx.fillText('M:' + p.mass, p.x, p.y - 6);
+            if (idx === activePlayerIndex) {
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(p.x - 3, p.y - 3, p.size + 6, p.size + 6);
+                ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(p.x + p.size/2 - 5, p.y - 20); ctx.lineTo(p.x + p.size/2 + 5, p.y - 20); ctx.lineTo(p.x + p.size/2, p.y - 10); ctx.fill();
+            } else { ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(p.x, p.y, p.size, p.size); }
+        });
+        
+        ctx.restore(); drawTutorialOverlay(); 
+        
+        if (gameState === 'saveMenu') { drawSaveMenu(); }
+    }
+
+    function checkAABB(r1, r2) { let r1w = r1.size || r1.w; let r1h = r1.size || r1.h; let r2w = r2.size || r2.w; let r2h = r2.size || r2.h; return (r1.x < r2.x + r2w && r1.x + r1w > r2.x && r1.y < r2.y + r2h && r1.y + r1h > r2.y); }
+    function isInEndPlatform(p) { return p.x >= 2250 + OFFSET && p.x <= 3250 + OFFSET && p.y <= 200 && p.onGround; }
+    function createParticles(x, y, count, color) { for (let i = 0; i < count; i++) { particles.push({ x: x, y: y, vx: (Math.random() - 0.5) * 12, vy: (Math.random() - 0.5) * 12, size: Math.random() * 4 + 2, life: 20 + Math.random() * 20, maxLife: 40, color: color }); } }
+    function updateParticles() { for (let i = particles.length - 1; i >= 0; i--) { let pt = particles[i]; pt.x += pt.vx * TIME_SCALE; pt.y += pt.vy * TIME_SCALE; pt.life -= TIME_SCALE; if (pt.life <= 0) particles.splice(i, 1); } }
+    
+    function gameLoop() { try { update(); draw(); requestAnimationFrame(gameLoop); } catch (e) { ctx.fillStyle = 'red'; ctx.font = '20px monospace'; ctx.fillText("引擎错误: " + e.message, 20, 50); } }
+
+    fullReset(); updatePersistentUI(); gameLoop();
+
+    /* =============================================================================
+    [2026-03-21] 代码变动总结 (Proactive Intervention Protocol):
+    1. 画布响应式重构 (Viewport Scaling)：彻底废弃了 `width: 100vw`。在 CSS 中使用 `width: 100%; max-width: 75vw; max-height: 75vh; aspect-ratio: 16 / 9;` 的组合，将 Canvas 严格约束在屏幕中心 75% 的安全区内，并在任何屏幕比例下保持完美的等比缩放。
+    2. DOM 污染免疫 (Ad-Blocker Armor)：保持了 `position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);`，确保其彻底脱离文档流，免疫第三方容器底部的广告 div 挤压。
+    =============================================================================
+    */
+</script>
+</body>
+</html>
